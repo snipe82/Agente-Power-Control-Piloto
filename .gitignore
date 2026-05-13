@@ -1,0 +1,8 @@
+# Dependencias
+node_modules/
+
+# Credenciales de Google Cloud
+credenciales.json
+
+# Archivos de estado local (Evita conflictos en el repositorio)
+estado.json

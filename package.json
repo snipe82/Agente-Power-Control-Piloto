@@ -1,0 +1,23 @@
+{
+  "name": "agente-powercontrol---piloto",
+  "version": "1.0.0",
+  "description": "",
+  "main": "agente.js",
+  "scripts": {
+    "start": "node agente.js",
+    "dev": "nodemon agente.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@google-cloud/bigquery": "^8.3.0",
+    "axios": "^1.16.0",
+    "node-cron": "^4.2.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
+  }
+}

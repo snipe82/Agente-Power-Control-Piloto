@@ -1,0 +1,12 @@
+{
+    "watch": [
+        "agente.js"
+    ],
+    "ext": "js,json",
+    "ignore": [
+        "estado.json",
+        "credenciales.json",
+        "node_modules/"
+    ],
+    "delay": "1000"
+}
