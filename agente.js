@@ -3,39 +3,44 @@ const axios = require('axios');
 const cron = require('node-cron');
 const fs = require('fs');
 
-// --- CONFIGURACIÓN ---
+// ============================================================================
+// 🛠️ CONFIGURACIÓN Y UTILIDADES
+// ============================================================================
+
+// Pausa táctica para evadir el firewall del servidor (150 peticiones / 15 seg)
+const delay = ms => new Promise(res => setTimeout(res, ms));
+
 const STATE_FILE = './estado.json';
 const CREDENTIALS_FILE = './credenciales.json';
+const MERCHANTS_ALERTED_FILE = './comercios_alertados.json';
+const API_KEY = 'pc-antifraude-local-key-2026';
 
-// La URL base (IP y puerto) de tu PowerControl local
+// URLs de PowerControl (Local)
 const POWERCONTROL_BASE_URL = 'http://localhost:3015/api/v1/events';
+const POWERCONTROL_MANUAL_ALERT_URL = 'http://localhost:3015/api/v1/events/manual-alert';
 
-// Inicializar BigQuery usando el archivo de credenciales
+// Inicializar conexión con GCP
 const bigquery = new BigQuery({
     projectId: 'bbva-bnpl-pe-mo-project',
     keyFilename: CREDENTIALS_FILE
 });
 
-// --- ENRUTAMIENTO DINÁMICO ---
-// Esta función construye la URL final basada en el servicio de BigQuery
+// Enrutamiento dinámico para eventos RT y NRT
 function getUrlForService(servicio) {
-    // Si el servicio en BigQuery es "FullApplicationRT", la URL será:
-    // http://localhost:3015/api/v1/events/fullApplicationRT
-
-    // Convertimos la primera letra a minúscula para que coincida con la ruta de tu API
-    // "FullApplicationRT" -> "fullApplicationRT"
     const rutaEndpoint = servicio.charAt(0).toLowerCase() + servicio.slice(1);
-
     return `${POWERCONTROL_BASE_URL}/${rutaEndpoint}`;
 }
 
-// --- MANEJO DEL "MARCA-PÁGINAS" ---
+// ============================================================================
+// 🔖 GESTIÓN DEL ESTADO Y MEMORIA ANTI-DUPLICADOS
+// ============================================================================
+
+// --- Eventos RT/NRT (Marca-páginas) ---
 function getLastSyncDate() {
     if (fs.existsSync(STATE_FILE)) {
         const data = fs.readFileSync(STATE_FILE);
         return JSON.parse(data).lastSync;
     }
-    // Si no existe el archivo, buscamos desde hace 2 horas (en formato UTC)
     const fechaInicial = new Date(Date.now() - 2 * 60 * 60 * 1000);
     return fechaInicial.toISOString().replace('T', ' ').substring(0, 19);
 }
@@ -44,9 +49,30 @@ function saveLastSyncDate(newDate) {
     fs.writeFileSync(STATE_FILE, JSON.stringify({ lastSync: newDate }));
 }
 
-// --- NÚCLEO DEL AGENTE ---
+// --- Alertas Diarias (Lista Negra de Comercios) ---
+function getAlertedMerchants() {
+    if (fs.existsSync(MERCHANTS_ALERTED_FILE)) {
+        const data = fs.readFileSync(MERCHANTS_ALERTED_FILE);
+        return JSON.parse(data);
+    }
+    return [];
+}
+
+function saveAlertedMerchant(merchantId) {
+    const alerted = getAlertedMerchants();
+    if (!alerted.includes(merchantId)) {
+        alerted.push(merchantId);
+        // Guardamos con formato legible
+        fs.writeFileSync(MERCHANTS_ALERTED_FILE, JSON.stringify(alerted, null, 2));
+    }
+}
+
+// ============================================================================
+// 📦 NÚCLEO 1: EXTRACCIÓN DE EVENTOS TRANSACCIONALES (CADA 2 MIN)
+// ============================================================================
+
 async function processNewEvents() {
-    console.log('\n⏳ [AGENTE] Iniciando búsqueda en BigQuery...');
+    console.log('\n⏳ [AGENTE-EVENTOS] Iniciando búsqueda en BigQuery...');
     const lastSync = getLastSyncDate();
     let maxDateProcessed = lastSync;
 
@@ -70,63 +96,161 @@ async function processNewEvents() {
             LIMIT 1000
         `;
 
-        const options = {
-            query: query,
-            params: { lastSync: lastSync },
-        };
-
-        const [rows] = await bigquery.query(options);
+        const [rows] = await bigquery.query({ query: query, params: { lastSync: lastSync } });
 
         if (rows.length === 0) {
-            console.log('✅ [AGENTE] No hay tramas nuevas. Esperando a la siguiente revisión.');
+            console.log('✅ [AGENTE-EVENTOS] No hay tramas nuevas. Esperando a la siguiente revisión.');
             return;
         }
 
-        console.log(`📦 [AGENTE] Se encontraron ${rows.length} eventos nuevos. Enviando a PowerControl...`);
+        console.log(`📦 [AGENTE-EVENTOS] Se encontraron ${rows.length} eventos nuevos. Procesando...`);
 
-        // Procesar y enviar uno por uno
         for (const row of rows) {
             const payloadToPowerControl = typeof row.payload_request === 'string'
                 ? JSON.parse(row.payload_request)
                 : row.payload_request;
 
-            // Decidimos a qué URL enviar usando la nueva función
             const targetUrl = getUrlForService(row.servicio);
 
             try {
-                // Enviar a la URL específica del servicio
-                await axios.post(targetUrl, payloadToPowerControl, { // <-- Coma importante aquí
-                    headers: {
-                        'X-API-Key': 'pc-antifraude-local-key-2026'
-                    } // <-- Llave para cerrar los headers
-                }); // <-- Llave y paréntesis para cerrar la configuración de axios
+                await axios.post(targetUrl, payloadToPowerControl, { 
+                    headers: { 'x-api-key': API_KEY } 
+                }); 
 
-                console.log(`  ✔️ Enviado exitosamente a [${row.servicio}]: ${payloadToPowerControl.applicationid}`);
+                console.log(`  ✔️ Enviado a [${row.servicio}]: ${payloadToPowerControl.applicationid}`);
 
-                // Normalización de fecha para evitar error de nanosegundos
                 maxDateProcessed = new Date(row.fecha.value || row.fecha).toISOString();
                 saveLastSyncDate(maxDateProcessed);
 
+                await delay(150); // Muro de contención Firewall
+
             } catch (postError) {
-                console.error(`  ❌ Error al enviar evento ${payloadToPowerControl.applicationid || 'desconocido'} a la ruta ${targetUrl}:`, postError.message);
-                break;
+                console.error(`  ❌ Error al enviar evento a ${targetUrl}:`, postError.message);
+                break; // Detenemos el lote en caso de error del servidor
             }
         }
-
-        console.log('✅ [AGENTE] Lote terminado.');
+        console.log('✅ [AGENTE-EVENTOS] Lote terminado.');
 
     } catch (error) {
-        console.error('🚨 [AGENTE] Error crítico al consultar BigQuery:', error.message);
+        console.error('🚨 [AGENTE-EVENTOS] Error crítico en BigQuery:', error.message);
     }
 }
 
-// --- PROGRAMADOR ---
+// ============================================================================
+// 🚨 NÚCLEO 2: ALERTAS MANUALES DE IMPAGO (DIARIO)
+// ============================================================================
+
+async function processDailyAlerts() {
+    console.log('\n🚨 [AGENTE-ALERTAS] Iniciando revisión diaria de COMERCIOS CON IMPAGOS...');
+
+    try {
+        const query = `
+            SELECT 
+                pl.merchant_id AS customer_id, 
+                m.display_name,
+                COUNT(*) AS total_creditos,
+                COUNTIF(c.status = 'disabled') AS creditos_disabled,
+                ROUND(COUNTIF(c.status = 'disabled') * 100.0 / COUNT(*), 2) AS porcentaje_impagos
+            FROM 
+                \`bbva-bnpl-pe-mo-project.rds_bbva.loan\` l 
+            INNER JOIN 
+                \`bbva-bnpl-pe-mo-project.rds_bbva.pre_loan\` pl 
+                ON pl.id = l.pre_loan_id 
+            INNER JOIN 
+                \`bbva-bnpl-pe-mo-project.rds_bbva.customer\` c 
+                ON c.id = pl.customer_id
+            INNER JOIN 
+                \`bbva-bnpl-pe-mo-project.rds_bbva.merchant\` m
+                ON pl.merchant_id = m.id  
+            WHERE 
+                l.created_at <= TIMESTAMP(DATETIME_SUB(CURRENT_DATETIME('America/Lima'), INTERVAL 1 MONTH))
+            GROUP BY 
+                pl.merchant_id, 
+                m.display_name
+            HAVING 
+                ROUND(COUNTIF(c.status = 'disabled') * 100.0 / COUNT(*), 2) > 80 
+                AND COUNTIF(c.status = 'disabled') > 5
+            ORDER BY 
+                porcentaje_impagos DESC;
+        `;
+
+        const [rows] = await bigquery.query({ query: query });
+
+        if (rows.length === 0) {
+            console.log('✅ [AGENTE-ALERTAS] Cero resultados. Ningún comercio supera las reglas de riesgo.');
+            return;
+        }
+
+        const alertedMerchants = getAlertedMerchants();
+        
+        // Filtramos solo los que NO hemos alertado antes
+        const comerciosNuevos = rows.filter(row => !alertedMerchants.includes(row.customer_id));
+
+        if (comerciosNuevos.length === 0) {
+            console.log(`✅ [AGENTE-ALERTAS] Hay ${rows.length} comercios en riesgo, pero todos fueron alertados previamente. No se enviarán duplicados.`);
+            return;
+        }
+
+        console.log(`⚠️ [AGENTE-ALERTAS] Se detectaron ${comerciosNuevos.length} NUEVOS comercios con impagos. Inyectando alertas...`);
+
+        for (const row of comerciosNuevos) {
+            const comentarioDetallado = `COMERCIO CON IMPAGOS: El comercio "${row.display_name}" ha superado el límite de riesgo. Presenta un ${row.porcentaje_impagos}% de clientes deshabilitados (${row.creditos_disabled} créditos vencidos de un total de ${row.total_creditos} evaluados). Alerta automática vía Agente Node.`;
+
+            const alertPayload = {
+                customer_id: row.customer_id, 
+                application_id: null, 
+                review_comment: comentarioDetallado,
+                severity: "HIGH"
+            };
+
+            try {
+                const response = await axios.post(POWERCONTROL_MANUAL_ALERT_URL, alertPayload, {
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-api-key': API_KEY
+                    }
+                });
+
+                console.log(`  ✔️ Alerta insertada [IN_REVIEW] para ${row.display_name} | ID: ${response.data.data.alert_id}`);
+                
+                // Si la API lo aceptó, lo guardamos en la memoria para que nunca más se repita
+                saveAlertedMerchant(row.customer_id);
+
+                await delay(150); // Muro de contención Firewall
+
+            } catch (postError) {
+                const serverMsg = postError.response?.data?.message || postError.response?.data?.error || postError.message;
+                console.error(`  ❌ Error al crear alerta para ${row.display_name}:`, serverMsg);
+            }
+        }
+        console.log('✅ [AGENTE-ALERTAS] Revisión diaria terminada con éxito.');
+
+    } catch (error) {
+        console.error('🚨 [AGENTE-ALERTAS] Error crítico consultando impagos:', error.message);
+    }
+}
+
+// ============================================================================
+// ⏱️ PROGRAMADORES (CRON JOBS)
+// ============================================================================
+
+// 1. Ingesta Transaccional: Ejecutar cada 2 minutos
 cron.schedule('*/2 * * * *', () => {
     processNewEvents();
 });
 
-console.log('🚀 Agente PowerControl - Piloto iniciado correctamente.');
-console.log('Programado para revisar BigQuery cada 2 minutos. Presiona Ctrl+C para apagarlo.');
+// 2. Alertas de Impago: Ejecutar todos los días a la medianoche (Hora Perú)
+cron.schedule('0 0 * * *', () => {
+    processDailyAlerts();
+}, {
+    scheduled: true,
+    timezone: "America/Lima"
+});
 
-// Ejecutar la primera vez inmediatamente al levantar el programa
+console.log('🚀 Sistema Agente PowerControl [PILOTO] iniciado.');
+console.log(' - Ingesta RT/NRT: Activa (Cada 2 min).');
+console.log(' - Revisión Impagos: Activa (Diario a las 00:00 - Hora Lima).');
+console.log('Presiona Ctrl+C para detener la ejecución.');
+
+// Arranque inicial automático (Solo levanta eventos RT/NRT para no duplicar la alerta diaria)
 processNewEvents();
